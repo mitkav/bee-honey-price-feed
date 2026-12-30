@@ -1,0 +1,48 @@
+name: Sync Manuka Honey Prices
+
+on:
+  schedule:
+    - cron: '15 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-prices:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run official affiliate feed sync
+        env:
+          IMPACT_ACCOUNT_SID: ${{ secrets.IMPACT_ACCOUNT_SID }}
+          IMPACT_AUTH_TOKEN: ${{ secrets.IMPACT_AUTH_TOKEN }}
+          IMPACT_CATALOG_ID: ${{ secrets.IMPACT_CATALOG_ID }}
+          AWIN_FEED_URL: ${{ secrets.AWIN_FEED_URL }}
+          AWIN_FEED_KEY: ${{ secrets.AWIN_FEED_KEY }}
+          SHAREASALE_AFFILIATE_ID: ${{ secrets.SHAREASALE_AFFILIATE_ID }}
+          SHAREASALE_TOKEN: ${{ secrets.SHAREASALE_TOKEN }}
+          SHAREASALE_SECRET: ${{ secrets.SHAREASALE_SECRET }}
+          DIRECT_FEED_NZHONEYCO_URL: ${{ secrets.DIRECT_FEED_NZHONEYCO_URL }}
+          DIRECT_FEED_WEDDERSPOON_URL: ${{ secrets.DIRECT_FEED_WEDDERSPOON_URL }}
+          DIRECT_FEED_COMVITA_URL: ${{ secrets.DIRECT_FEED_COMVITA_URL }}
+        run: python scripts/sync_feeds.py --input manuka_prices.json --output manuka_prices.json --history manuka_price_history.json
+
+      - name: Commit and push daily snapshot and price updates
+        run: |
+          if git diff --quiet manuka_prices.json manuka_price_history.json; then
+            echo "No price or history changes detected."
+            exit 0
+          fi
+          git config user.name "bee-honey-price-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add manuka_prices.json manuka_price_history.json
+          git commit -m "chore: sync manuka prices & daily history ($(date -u +%Y-%m-%d))"
+          git push
