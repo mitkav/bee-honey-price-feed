@@ -3,6 +3,7 @@ name: Sync Manuka Honey Prices
 on:
   schedule:
     - cron: '15 6 * * *'
+    - cron: '47 14 * * *'
   workflow_dispatch:
 
 permissions: {}
