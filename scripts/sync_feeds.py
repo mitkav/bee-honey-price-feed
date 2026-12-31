@@ -16,11 +16,51 @@ import hmac
 import io
 import json
 import os
+import re
 import statistics
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Dict, List, Optional, Tuple
+
+MAX_FEED_BYTES = 20 * 1024 * 1024
+USER_AGENT = "bee-honey-price-feed/1.0"
+
+
+def is_safe_https_url(url: str) -> bool:
+    if not isinstance(url, str):
+        return False
+    s = url.strip()
+    if not s or any(ch in s for ch in (" ", "\t", "\r", "\n")):
+        return False
+    parsed = urllib.parse.urlparse(s)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    return True
+
+
+def sanitize_error_message(exc: Exception) -> str:
+    msg = str(exc)
+    msg = re.sub(r"\?[^\s'\"<>]+", "?[REDACTED]", msg)
+    msg = re.sub(r"(?i)Basic\s+[A-Za-z0-9+/=]+", "Basic [REDACTED]", msg)
+    return msg
+
+
+def _read_bounded(url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 25) -> bytes:
+    if not is_safe_https_url(url):
+        raise ValueError("Refusing non-HTTPS or malformed URL")
+    req_headers = {"User-Agent": USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url.strip(), headers=req_headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read(MAX_FEED_BYTES + 1)
+        if len(raw) > MAX_FEED_BYTES:
+            raise ValueError(f"Feed response exceeded {MAX_FEED_BYTES} byte limit")
+        return raw
 
 
 def utc_now_iso() -> str:
@@ -32,15 +72,11 @@ def today_iso() -> str:
 
 
 def fetch_json(url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 25) -> dict:
-    req = urllib.request.Request(url, headers=headers or {}, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return json.loads(_read_bounded(url, headers=headers, timeout=timeout).decode("utf-8"))
 
 
 def fetch_text(url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 25) -> str:
-    req = urllib.request.Request(url, headers=headers or {}, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+    return _read_bounded(url, headers=headers, timeout=timeout).decode("utf-8", errors="replace")
 
 
 def parse_price(value) -> Optional[float]:
@@ -84,8 +120,12 @@ def sync_impact_manukora(items: List[dict]) -> Tuple[int, bool]:
                     item["price_usd"] = new_price
                     item["in_stock"] = str(ci.get("StockAvailability", "InStock")).lower() != "outofstock"
                     if ci.get("Url"):
-                        item["url"] = ci["Url"]
-                        item["affiliate_network"] = "impact_live"
+                        cand = str(ci["Url"]).strip()
+                        if is_safe_https_url(cand):
+                            item["url"] = cand
+                            item["affiliate_network"] = "impact_live"
+                        else:
+                            print(f"[warn] Impact: rejected unsafe URL for {item['sku_id']}", file=sys.stderr)
                     item["last_verified"] = today_iso()
                     updated += 1
                     break
@@ -123,8 +163,12 @@ def sync_awin_manuka_doctor(items: List[dict]) -> Tuple[int, bool]:
                     stock_str = str(row.get("in_stock", "1")).strip().lower()
                     item["in_stock"] = stock_str not in ("0", "false", "out of stock", "no")
                     if row.get("aw_deep_link"):
-                        item["url"] = row["aw_deep_link"]
-                        item["affiliate_network"] = "awin_live"
+                        cand = str(row["aw_deep_link"]).strip()
+                        if is_safe_https_url(cand):
+                            item["url"] = cand
+                            item["affiliate_network"] = "awin_live"
+                        else:
+                            print(f"[warn] Awin: rejected unsafe URL for {item['sku_id']}", file=sys.stderr)
                     item["last_verified"] = today_iso()
                     updated += 1
                     break
@@ -161,8 +205,12 @@ def sync_shareasale_manukaguard(items: List[dict]) -> Tuple[int, bool]:
                 if new_price:
                     item["price_usd"] = new_price
                     if row.get("URL") or row.get("url"):
-                        item["url"] = row.get("URL") or row.get("url")
-                        item["affiliate_network"] = "shareasale_live"
+                        cand = str(row.get("URL") or row.get("url")).strip()
+                        if is_safe_https_url(cand):
+                            item["url"] = cand
+                            item["affiliate_network"] = "shareasale_live"
+                        else:
+                            print(f"[warn] ShareASale: rejected unsafe URL for {item['sku_id']}", file=sys.stderr)
                     item["last_verified"] = today_iso()
                     updated += 1
                     break
@@ -199,8 +247,12 @@ def sync_direct_feed(items: List[dict], brand_slug: str, env_var: str) -> Tuple[
             if "in_stock" in match:
                 item["in_stock"] = str(match["in_stock"]).lower() not in ("0", "false", "no")
             if match.get("url"):
-                item["url"] = match["url"]
-                item["affiliate_network"] = "direct_live"
+                cand = str(match["url"]).strip()
+                if is_safe_https_url(cand):
+                    item["url"] = cand
+                    item["affiliate_network"] = "direct_live"
+                else:
+                    print(f"[warn] Direct ({brand_slug}): rejected unsafe URL for {item['sku_id']}", file=sys.stderr)
             item["last_verified"] = today_iso()
             updated += 1
     print(f"[ok] Direct ({brand_slug}): updated {updated} SKU(s)")
@@ -224,6 +276,9 @@ def validate_payload(data: dict) -> None:
         c100 = (float(it["price_usd"]) / (float(it["mgo"]) * (float(it["weight_g"]) / 1000.0))) * 100.0
         if c100 < 2.0 or c100 > 500.0:
             raise ValueError(f"{sid}: implausible cost/100mg MGO = ${c100:.2f}")
+        if it.get("url") is not None and str(it["url"]).strip() != "":
+            if not is_safe_https_url(str(it["url"])):
+                raise ValueError(f"{sid}: unsafe or non-HTTPS url rejected")
 
 
 def record_daily_history(data: dict, history_path: str) -> None:
@@ -306,7 +361,7 @@ def main() -> int:
             total_updated += count
             any_feed_ran = any_feed_ran or ran
         except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, KeyError, ValueError) as exc:
-            print(f"[warn] Adapter error (keeping baseline): {exc}", file=sys.stderr)
+            print(f"[warn] Adapter error (keeping baseline): {sanitize_error_message(exc)}", file=sys.stderr)
 
     if any_feed_ran and total_updated > 0:
         data["meta"]["last_verified_utc"] = utc_now_iso()
